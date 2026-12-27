@@ -1,0 +1,7 @@
+bin/
+obj/
+*.wixpdb
+*.zip
+*.user
+*.suo
+.vs/

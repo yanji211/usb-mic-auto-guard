@@ -1,0 +1,18 @@
+' USB Mic Auto Guard - Portable Uninstall Launcher
+Option Explicit
+Dim fso, sh, dir, ps1, ret
+Set fso = CreateObject("Scripting.FileSystemObject")
+Set sh = CreateObject("WScript.Shell")
+dir = fso.GetParentFolderName(WScript.ScriptFullName)
+ps1 = dir & "\UsbMicGuard-Setup.ps1"
+
+If WScript.Arguments.Count < 1 Or WScript.Arguments(0) <> "elevated" Then
+    ret = sh.ShellExecute("wscript.exe", """" & WScript.ScriptFullName & """ elevated", "", "runas", 0)
+    If ret <= 32 Then
+        MsgBox "Administrator approval is required to remove the service.", 48, "USB Mic Auto Guard"
+    End If
+    WScript.Quit 0
+End If
+
+sh.ShellExecute "powershell.exe", "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & ps1 & """ -Uninstall", "", "", 0
+WScript.Quit 0

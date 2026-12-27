@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="USB Mic Auto Guard" Manufacturer="成都曼巴科技有限公司"
+           Version="1.0.1.0" UpgradeCode="8A9F3D1E-7C24-4E5B-9A61-2D3F0E1B8C74">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of USB Mic Auto Guard is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Feature Id="MainFeature" Title="USB Mic Auto Guard" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+    </Feature>
+
+    <!-- Show a visible success dialog on the interactive user desktop after installation -->
+    <CustomAction Id="ShowSuccessNotice" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]UsbMicGuardSvc.exe&quot; -notice"
+                  Execute="immediate" Impersonate="yes" Return="asyncNoWait" />
+    <InstallUISequence>
+      <Custom Action="ShowSuccessNotice" After="ExecuteAction" Condition="NOT Installed" />
+    </InstallUISequence>
+  </Package>
+
+  <Fragment>
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="UsbMicGuard" />
+    </StandardDirectory>
+  </Fragment>
+
+  <Fragment>
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="ServiceComponent" Guid="*">
+        <File Id="ServiceExe" Source="$(var.SourceDir)\bin\UsbMicGuardSvc.exe" KeyPath="yes" />
+        <ServiceInstall Id="UsbMicGuardInstall" Name="UsbMicGuard"
+                        DisplayName="USB Mic Auto Guard"
+                        Description="Monitors the default USB microphone and power-cycles its hub port on silent drop."
+                        Type="ownProcess" Start="auto" ErrorControl="normal" Vital="yes" />
+        <ServiceControl Id="UsbMicGuardControl" Name="UsbMicGuard"
+                        Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+      </Component>
+      <Component Id="ConfigComponent" Guid="*">
+        <File Id="ConfigFile" Source="$(var.SourceDir)\UsbMicGuard.config" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+</Wix>
