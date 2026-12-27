@@ -9,11 +9,12 @@ WHAT IT DOES
 - Every 2 seconds checks whether that USB microphone is still present and active.
 - On silent USB drop (2 consecutive checks), runs a 3-stage automatic recovery:
   1) IOCTL_USB_HUB_CYCLE_PORT on the parent hub port (software unplug/replug);
-  2) CM_Reenumerate_DevNode on the parent hub;
-  3) Disable/Enable the parent hub to force full port re-enumeration (other USB
-     devices on that hub briefly reconnect; no OS reboot).
-  Win10 21H2+ / Win11 return ERROR_NOT_SUPPORTED (50) when the device already
-  dropped off the bus, so stage 1 is skipped straight to stage 2 in that case.
+  2) pnputil /restart-device on the parent USB root hub;
+  3) pnputil /restart-device on the parent PCI xHCI host controller (found
+     dynamically via CM_Get_Parent, never hardcoded).
+  Stages 2/3 briefly reconnect other USB devices on that hub/controller (2-5s);
+  no OS reboot. Win10 21H2+ / Win11 return ERROR_NOT_SUPPORTED (50) when the
+  device already dropped off the bus, so stage 1 is skipped straight to stage 2.
   30s cooldown, 20s recovery wait per stage.
 - Logs to %ProgramData%\UsbMicGuard\usb-mic-guard.log and Windows Application event
   log (source UsbMicGuard). Heartbeat every 30 minutes.

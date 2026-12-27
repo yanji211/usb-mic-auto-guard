@@ -18,11 +18,6 @@ namespace UsbMicGuardSvc
     internal static class Native
     {
         public const uint DIGCF_PRESENT = 0x00000002;
-        public const uint DIGCF_ALLCLASSES = 0x00000040;
-        public const uint DIF_PROPERTYCHANGE = 0x00000012;
-        public const uint DICS_ENABLE = 0x00000001;
-        public const uint DICS_DISABLE = 0x00000002;
-        public const uint DICS_FLAG_GLOBAL = 0x00000001;
         public const uint SPDRP_DEVICEDESC = 0x00000000;
         public const uint SPDRP_SERVICE = 0x00000004;
         public const uint SPDRP_FRIENDLYNAME = 0x0000000C;
@@ -53,22 +48,6 @@ namespace UsbMicGuardSvc
             public uint StatusReturned;
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        public struct SP_CLASSINSTALL_HEADER
-        {
-            public uint cbSize;
-            public uint InstallFunction;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        public struct SP_PROPCHANGE_PARAMS
-        {
-            public SP_CLASSINSTALL_HEADER ClassInstallHeader;
-            public uint StateChange;
-            public uint Scope;
-            public uint HwProfile;
-        }
-
         [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr SetupDiGetClassDevsW(ref Guid classGuid, string enumerator, IntPtr hwndParent, uint flags);
 
@@ -93,17 +72,6 @@ namespace UsbMicGuardSvc
 
         [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         public static extern uint CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);
-
-        [DllImport("cfgmgr32.dll", ExactSpelling = true)]
-        public static extern uint CM_Reenumerate_DevNode(uint dnDevInst, uint ulFlags);
-
-        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        public static extern bool SetupDiSetClassInstallParamsW(IntPtr deviceInfoSet,
-            ref SP_DEVINFO_DATA deviceInfoData, ref SP_PROPCHANGE_PARAMS classInstallParams, uint classInstallParamsSize);
-
-        [DllImport("setupapi.dll", SetLastError = true)]
-        public static extern bool SetupDiCallClassInstaller(uint installFunction,
-            IntPtr deviceInfoSet, ref SP_DEVINFO_DATA deviceInfoData);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr CreateFileW(string fileName, uint desiredAccess, uint shareMode,
@@ -658,47 +626,84 @@ namespace UsbMicGuardSvc
             finally { Native.CloseHandle(h); }
         }
 
-        // Escalation 1: ask PnP to re-enumerate the parent hub (non-disruptive to other ports).
-        private string ReenumerateNode(string instanceId)
+        // Escalation 1/2: use the built-in pnputil /restart-device (disable + enable by
+        // instance ID). Works on an empty port / dropped device, no OS reboot required.
+        // Devices sharing the hub briefly reconnect (2-5s).
+        private string RestartNode(string instanceId)
         {
-            uint devInst;
-            uint cr = Native.CM_Locate_DevNodeW(out devInst, instanceId, 0);
-            if (cr != Native.CR_SUCCESS) return "REENUM locate failed cr=" + cr;
-            cr = Native.CM_Reenumerate_DevNode(devInst, 0);
-            return "REENUM cr=" + cr + " node=" + devInst;
-        }
-
-        // Escalation 2: disable then enable the parent hub, forcing a full port re-enumeration.
-        // Devices sharing this hub briefly reconnect (no OS reboot required).
-        private string ToggleNode(string instanceId, bool enable)
-        {
-            Guid all = Guid.Empty;
-            IntPtr set = Native.SetupDiGetClassDevsW(ref all, null, IntPtr.Zero, Native.DIGCF_ALLCLASSES);
-            if (set == IntPtr.Zero || set == new IntPtr(-1))
-                return (enable ? "ENABLE" : "DISABLE") + " SetupDi failed err=" + Marshal.GetLastWin32Error();
             try
             {
-                Native.SP_DEVINFO_DATA data = new Native.SP_DEVINFO_DATA();
-                data.cbSize = (uint)Marshal.SizeOf(typeof(Native.SP_DEVINFO_DATA));
-                uint idx = 0;
-                while (Native.SetupDiEnumDeviceInfo(set, idx++, ref data))
+                string exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "pnputil.exe");
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = exe;
+                psi.Arguments = "/restart-device \"" + instanceId + "\"";
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
                 {
-                    string id = GetInstanceId(set, ref data);
-                    if (string.IsNullOrEmpty(id) || !id.Equals(instanceId, StringComparison.OrdinalIgnoreCase)) continue;
-                    Native.SP_PROPCHANGE_PARAMS p = new Native.SP_PROPCHANGE_PARAMS();
-                    p.ClassInstallHeader.cbSize = (uint)Marshal.SizeOf(typeof(Native.SP_CLASSINSTALL_HEADER));
-                    p.ClassInstallHeader.InstallFunction = Native.DIF_PROPERTYCHANGE;
-                    p.StateChange = enable ? Native.DICS_ENABLE : Native.DICS_DISABLE;
-                    p.Scope = Native.DICS_FLAG_GLOBAL;
-                    if (!Native.SetupDiSetClassInstallParamsW(set, ref data, ref p,
-                        (uint)Marshal.SizeOf(typeof(Native.SP_PROPCHANGE_PARAMS))))
-                        return (enable ? "ENABLE" : "DISABLE") + " params failed err=" + Marshal.GetLastWin32Error();
-                    bool ok = Native.SetupDiCallClassInstaller(Native.DIF_PROPERTYCHANGE, set, ref data);
-                    return (enable ? "ENABLE" : "DISABLE") + " " + (ok ? "OK" : "failed err=" + Marshal.GetLastWin32Error());
+                    string o = p.StandardOutput.ReadToEnd();
+                    string e = p.StandardError.ReadToEnd();
+                    if (!p.WaitForExit(30000))
+                    {
+                        try { p.Kill(); } catch { }
+                        return "pnputil timeout";
+                    }
+                    string all = (o + " " + e).Replace("\r", " ").Replace("\n", " ").Trim();
+                    if (all.Length > 220) all = all.Substring(0, 220);
+                    return "pnputil exit=" + p.ExitCode + (all.Length > 0 ? " " + all : "");
                 }
-                return (enable ? "ENABLE" : "DISABLE") + " node not found";
             }
-            finally { Native.SetupDiDestroyDeviceInfoList(set); }
+            catch (Exception ex) { return "pnputil error " + ex.Message; }
+        }
+
+        // Walk up from the USB hub to its PCI host controller (dynamic, no hardcoding).
+        private string FindParentController(string hubInstanceId)
+        {
+            uint cur;
+            if (Native.CM_Locate_DevNodeW(out cur, hubInstanceId, 0) != Native.CR_SUCCESS) return "";
+            for (int i = 0; i < 8; i++)
+            {
+                uint parent;
+                if (Native.CM_Get_Parent(out parent, cur, 0) != Native.CR_SUCCESS) break;
+                StringBuilder sb = new StringBuilder(512);
+                if (Native.CM_Get_Device_IDW(parent, sb, (uint)sb.Capacity, 0) != Native.CR_SUCCESS) break;
+                string id = sb.ToString();
+                if (id.StartsWith(@"PCI\", StringComparison.OrdinalIgnoreCase)) return id;
+                cur = parent;
+            }
+            return "";
+        }
+
+        // Read-only diagnostic for -diag mode (no admin rights needed).
+        public string Diag()
+        {
+            StringBuilder sb = new StringBuilder();
+            Binding b = _bind;
+            if (b == null)
+            {
+                List<UsbAudioDevice> ds;
+                b = ResolveBinding(out ds);
+            }
+            sb.AppendLine("BIND " + (b == null ? "(none)" : b.VidPid + " hub=" + b.Hub + " port=" + b.Port));
+            if (b == null || string.IsNullOrEmpty(b.Hub)) return sb.ToString();
+            uint inst;
+            uint cr = Native.CM_Locate_DevNodeW(out inst, b.Hub, 0);
+            sb.AppendLine("HUB locate cr=" + cr + " devInst=" + inst);
+            uint cur = inst;
+            for (int i = 0; i < 8; i++)
+            {
+                uint parent;
+                if (Native.CM_Get_Parent(out parent, cur, 0) != Native.CR_SUCCESS) break;
+                StringBuilder id = new StringBuilder(512);
+                if (Native.CM_Get_Device_IDW(parent, id, (uint)id.Capacity, 0) != Native.CR_SUCCESS) break;
+                sb.AppendLine("  ANCESTOR[" + i + "] " + id.ToString());
+                cur = parent;
+            }
+            sb.AppendLine("SCAN audio devices=" + ScanUsbAudioDevices().Count);
+            sb.AppendLine("CONTROLLER " + (string.IsNullOrEmpty(FindParentController(b.Hub)) ? "(none)" : FindParentController(b.Hub)));
+            return sb.ToString();
         }
 
         private bool WaitForRecovery(uint status, string stage)
@@ -853,15 +858,19 @@ namespace UsbMicGuardSvc
 
                         if (!recovered)
                         {
-                            Log("ESCALATE1 " + ReenumerateNode(_bind.Hub));
-                            recovered = WaitForRecovery(0, "hub-reenumerate");
+                            Log("ESCALATE1 " + RestartNode(_bind.Hub));
+                            recovered = WaitForRecovery(0, "hub-restart");
                         }
                         if (!recovered)
                         {
-                            Log("ESCALATE2 " + ToggleNode(_bind.Hub, false));
-                            WaitOrStop(2);
-                            Log("ESCALATE2 " + ToggleNode(_bind.Hub, true));
-                            recovered = WaitForRecovery(0, "hub-power-cycle");
+                            string ctrl = FindParentController(_bind.Hub);
+                            if (string.IsNullOrEmpty(ctrl))
+                                Log("ESCALATE2 no parent PCI host controller found for " + _bind.Hub);
+                            else
+                            {
+                                Log("ESCALATE2 controller=" + ctrl + " " + RestartNode(ctrl));
+                                recovered = WaitForRecovery(0, "xhci-controller-restart");
+                            }
                         }
                         cooled = true;
                     }
@@ -917,6 +926,22 @@ namespace UsbMicGuardSvc
 
         public static int Main(string[] args)
         {
+            if (args != null && args.Length > 0 && args[0].Equals("-diag", StringComparison.OrdinalIgnoreCase))
+            {
+                using (ManualResetEvent stop = new ManualResetEvent(true))
+                {
+                    GuardEngine eng = new GuardEngine(AppDomain.CurrentDomain.BaseDirectory, stop);
+                    string report = eng.Diag();
+                    try
+                    {
+                        File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "diag.txt"),
+                            report, Encoding.UTF8);
+                    }
+                    catch { }
+                    Console.WriteLine(report);
+                }
+                return 0;
+            }
             if (args != null && args.Length > 0 && args[0].Equals("-notice", StringComparison.OrdinalIgnoreCase))
             {
                 string bound = "";

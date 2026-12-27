@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="USB Mic Auto Guard" Manufacturer="成都曼巴科技有限公司"
-           Version="1.0.2.0" UpgradeCode="8A9F3D1E-7C24-4E5B-9A61-2D3F0E1B8C74">
+           Version="1.0.3.0" UpgradeCode="8A9F3D1E-7C24-4E5B-9A61-2D3F0E1B8C74">
     <MajorUpgrade DowngradeErrorMessage="A newer version of USB Mic Auto Guard is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
@@ -30,7 +30,7 @@
         <File Id="ServiceExe" Source="$(var.SourceDir)\bin\UsbMicGuardSvc.exe" KeyPath="yes" />
         <ServiceInstall Id="UsbMicGuardInstall" Name="UsbMicGuard"
                         DisplayName="USB Mic Auto Guard"
-                        Description="Monitors the default USB microphone and auto-recovers silent USB drops (port cycle, hub re-enumerate, hub reset)."
+                        Description="Monitors the default USB microphone and auto-recovers silent USB drops (port cycle, hub restart, xHCI controller restart)."
                         Type="ownProcess" Start="auto" ErrorControl="normal" Vital="yes" />
         <ServiceControl Id="UsbMicGuardControl" Name="UsbMicGuard"
                         Start="install" Stop="both" Remove="uninstall" Wait="yes" />
