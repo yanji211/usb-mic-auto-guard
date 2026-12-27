@@ -18,6 +18,11 @@ namespace UsbMicGuardSvc
     internal static class Native
     {
         public const uint DIGCF_PRESENT = 0x00000002;
+        public const uint DIGCF_ALLCLASSES = 0x00000040;
+        public const uint DIF_PROPERTYCHANGE = 0x00000012;
+        public const uint DICS_ENABLE = 0x00000001;
+        public const uint DICS_DISABLE = 0x00000002;
+        public const uint DICS_FLAG_GLOBAL = 0x00000001;
         public const uint SPDRP_DEVICEDESC = 0x00000000;
         public const uint SPDRP_SERVICE = 0x00000004;
         public const uint SPDRP_FRIENDLYNAME = 0x0000000C;
@@ -48,6 +53,22 @@ namespace UsbMicGuardSvc
             public uint StatusReturned;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SP_CLASSINSTALL_HEADER
+        {
+            public uint cbSize;
+            public uint InstallFunction;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SP_PROPCHANGE_PARAMS
+        {
+            public SP_CLASSINSTALL_HEADER ClassInstallHeader;
+            public uint StateChange;
+            public uint Scope;
+            public uint HwProfile;
+        }
+
         [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr SetupDiGetClassDevsW(ref Guid classGuid, string enumerator, IntPtr hwndParent, uint flags);
 
@@ -69,6 +90,20 @@ namespace UsbMicGuardSvc
 
         [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         public static extern uint CM_Get_Device_IDW(uint dnDevInst, StringBuilder buffer, uint bufferLen, uint ulFlags);
+
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        public static extern uint CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);
+
+        [DllImport("cfgmgr32.dll", ExactSpelling = true)]
+        public static extern uint CM_Reenumerate_DevNode(uint dnDevInst, uint ulFlags);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool SetupDiSetClassInstallParamsW(IntPtr deviceInfoSet,
+            ref SP_DEVINFO_DATA deviceInfoData, ref SP_PROPCHANGE_PARAMS classInstallParams, uint classInstallParamsSize);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        public static extern bool SetupDiCallClassInstaller(uint installFunction,
+            IntPtr deviceInfoSet, ref SP_DEVINFO_DATA deviceInfoData);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr CreateFileW(string fileName, uint desiredAccess, uint shareMode,
@@ -623,6 +658,73 @@ namespace UsbMicGuardSvc
             finally { Native.CloseHandle(h); }
         }
 
+        // Escalation 1: ask PnP to re-enumerate the parent hub (non-disruptive to other ports).
+        private string ReenumerateNode(string instanceId)
+        {
+            uint devInst;
+            uint cr = Native.CM_Locate_DevNodeW(out devInst, instanceId, 0);
+            if (cr != Native.CR_SUCCESS) return "REENUM locate failed cr=" + cr;
+            cr = Native.CM_Reenumerate_DevNode(devInst, 0);
+            return "REENUM cr=" + cr + " node=" + devInst;
+        }
+
+        // Escalation 2: disable then enable the parent hub, forcing a full port re-enumeration.
+        // Devices sharing this hub briefly reconnect (no OS reboot required).
+        private string ToggleNode(string instanceId, bool enable)
+        {
+            Guid all = Guid.Empty;
+            IntPtr set = Native.SetupDiGetClassDevsW(ref all, null, IntPtr.Zero, Native.DIGCF_ALLCLASSES);
+            if (set == IntPtr.Zero || set == new IntPtr(-1))
+                return (enable ? "ENABLE" : "DISABLE") + " SetupDi failed err=" + Marshal.GetLastWin32Error();
+            try
+            {
+                Native.SP_DEVINFO_DATA data = new Native.SP_DEVINFO_DATA();
+                data.cbSize = (uint)Marshal.SizeOf(typeof(Native.SP_DEVINFO_DATA));
+                uint idx = 0;
+                while (Native.SetupDiEnumDeviceInfo(set, idx++, ref data))
+                {
+                    string id = GetInstanceId(set, ref data);
+                    if (string.IsNullOrEmpty(id) || !id.Equals(instanceId, StringComparison.OrdinalIgnoreCase)) continue;
+                    Native.SP_PROPCHANGE_PARAMS p = new Native.SP_PROPCHANGE_PARAMS();
+                    p.ClassInstallHeader.cbSize = (uint)Marshal.SizeOf(typeof(Native.SP_CLASSINSTALL_HEADER));
+                    p.ClassInstallHeader.InstallFunction = Native.DIF_PROPERTYCHANGE;
+                    p.StateChange = enable ? Native.DICS_ENABLE : Native.DICS_DISABLE;
+                    p.Scope = Native.DICS_FLAG_GLOBAL;
+                    if (!Native.SetupDiSetClassInstallParamsW(set, ref data, ref p,
+                        (uint)Marshal.SizeOf(typeof(Native.SP_PROPCHANGE_PARAMS))))
+                        return (enable ? "ENABLE" : "DISABLE") + " params failed err=" + Marshal.GetLastWin32Error();
+                    bool ok = Native.SetupDiCallClassInstaller(Native.DIF_PROPERTYCHANGE, set, ref data);
+                    return (enable ? "ENABLE" : "DISABLE") + " " + (ok ? "OK" : "failed err=" + Marshal.GetLastWin32Error());
+                }
+                return (enable ? "ENABLE" : "DISABLE") + " node not found";
+            }
+            finally { Native.SetupDiDestroyDeviceInfoList(set); }
+        }
+
+        private bool WaitForRecovery(uint status, string stage)
+        {
+            DateTime deadline = DateTime.Now.AddSeconds(_waitRecoverSec);
+            while (DateTime.Now < deadline && !_stop.WaitOne(1000))
+            {
+                List<UsbAudioDevice> d2;
+                Binding re = ResolveBinding(out d2);
+                if (re != null && re.VidPid == _bind.VidPid)
+                {
+                    _bind = re;
+                    SaveBinding();
+                    Log("AUTO_RECOVERED stage=" + stage + " usbdStatus=" + status);
+                    return true;
+                }
+                if (ExistsPresentComposite(_bind.VidPid, d2) &&
+                    (string.IsNullOrEmpty(_bind.EndpointGuid) || ReadEndpointState(_bind.EndpointGuid) == 1))
+                {
+                    Log("AUTO_RECOVERED stage=" + stage + " usbdStatus=" + status);
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private void WaitOrStop(int seconds)
         {
             for (int i = 0; i < seconds; i++)
@@ -743,32 +845,29 @@ namespace UsbMicGuardSvc
                         _cycleCount++;
                         Log("CYCLE #" + _cycleCount + " result=" + res);
 
-                        DateTime deadline = DateTime.Now.AddSeconds(_waitRecoverSec);
-                        while (DateTime.Now < deadline && !_stop.WaitOne(1000))
+                        // err=50/433/1167 means the device already dropped off the USB bus;
+                        // cycling an empty port cannot work, so escalate immediately.
+                        bool devGone = (err == 50 || err == 433 || err == 1167);
+                        if (!devGone)
+                            recovered = WaitForRecovery(status, "port-cycle");
+
+                        if (!recovered)
                         {
-                            List<UsbAudioDevice> d2;
-                            Binding re = ResolveBinding(out d2);
-                            if (re != null && re.VidPid == _bind.VidPid)
-                            {
-                                recovered = true;
-                                _bind = re;
-                                SaveBinding();
-                                Log("AUTO_RECOVERED after port power cycle (usbdStatus=" + status + ")");
-                                break;
-                            }
-                            if (ExistsPresentComposite(_bind.VidPid, d2) &&
-                                (string.IsNullOrEmpty(_bind.EndpointGuid) || ReadEndpointState(_bind.EndpointGuid) == 1))
-                            {
-                                recovered = true;
-                                Log("AUTO_RECOVERED after port power cycle (usbdStatus=" + status + ")");
-                                break;
-                            }
+                            Log("ESCALATE1 " + ReenumerateNode(_bind.Hub));
+                            recovered = WaitForRecovery(0, "hub-reenumerate");
+                        }
+                        if (!recovered)
+                        {
+                            Log("ESCALATE2 " + ToggleNode(_bind.Hub, false));
+                            WaitOrStop(2);
+                            Log("ESCALATE2 " + ToggleNode(_bind.Hub, true));
+                            recovered = WaitForRecovery(0, "hub-power-cycle");
                         }
                         cooled = true;
                     }
 
                     if (!recovered)
-                        Log("NEED_UNPLUG port cycle did not restore device; unplug/replug once (no reboot needed)");
+                        Log("NEED_UNPLUG all automatic recovery stages failed; unplug/replug once (no reboot needed)");
                     _miss = 0;
                     _lastHeartbeat = DateTime.Now;
                     WaitOrStop(cooled ? 5 : 2);

@@ -22,15 +22,15 @@
 
 ## 二、功能特性
 
-| 特性 | 说明 |
-|---|---|
-| 动态绑定 | 通过 Core Audio `IMMDeviceEnumerator` 取默认录音端点，结合 SetupAPI 枚举 USB Audio 设备，自动得出 `VID/PID`、父 Hub 与端口号；不写死任何设备 ID、端点 GUID 或端口 |
-| 跟随切换 | 默认输入换成别的麦克风、或麦克风换到另一个 USB 口时，记录 `TARGET_CHANGED` 并自动重新绑定 |
-| 自动恢复 | 每 2 秒巡检，连续 2 次确认掉线后向父 Hub 端口发 `IOCTL_USB_HUB_CYCLE_PORT`（端口电源循环 = 软件拔插），等待 20 秒重新枚举；30 秒冷却防抖 |
-| 安装成功提示 | MSI 安装完成弹出中文提示框，显示「安装成功」及已绑定的麦克风 |
-| 无窗口后台服务 | 注册为 Windows 服务 `UsbMicGuard`（`LocalSystem`，自动启动，失败 5 秒自动重启） |
-| 零额外运行时 | 仅依赖 Windows 自带的 .NET Framework 4.x、SetupAPI、CfgMgr32、Core Audio |
-| 完整日志 | 写 `%ProgramData%\UsbMicGuard\usb-mic-guard.log` 与系统「应用程序」事件日志（源 `UsbMicGuard`），每 30 分钟一条心跳 |
+| 特性      | 说明                                                                                                                       |
+| ------- | ------------------------------------------------------------------------------------------------------------------------ |
+| 动态绑定    | 通过 Core Audio `IMMDeviceEnumerator` 取默认录音端点，结合 SetupAPI 枚举 USB Audio 设备，自动得出 `VID/PID`、父 Hub 与端口号；不写死任何设备 ID、端点 GUID 或端口 |
+| 跟随切换    | 默认输入换成别的麦克风、或麦克风换到另一个 USB 口时，记录 `TARGET_CHANGED` 并自动重新绑定                                                                 |
+| 自动恢复（三级） | 每 2 秒巡检，连续 2 次确认掉线后依次尝试：① 父 Hub 端口电源循环 `IOCTL_USB_HUB_CYCLE_PORT`（软件拔插）；② `CM_Reenumerate_DevNode` 重新枚举父 Hub；③ 禁用/启用父 Hub 强制全端口重枚举。每级等待 20 秒，30 秒冷却防抖 |
+| 安装成功提示  | MSI 安装完成弹出中文提示框，显示「安装成功」及已绑定的麦克风                                                                                         |
+| 无窗口后台服务 | 注册为 Windows 服务 `UsbMicGuard`（`LocalSystem`，自动启动，失败 5 秒自动重启）                                                              |
+| 零额外运行时  | 仅依赖 Windows 自带的 .NET Framework 4.x、SetupAPI、CfgMgr32、Core Audio                                                          |
+| 完整日志    | 写 `%ProgramData%\UsbMicGuard\usb-mic-guard.log` 与系统「应用程序」事件日志（源 `UsbMicGuard`），每 30 分钟一条心跳                               |
 
 ## 三、安装
 
@@ -89,28 +89,33 @@ wix build Product.wxs -o UsbMicGuard-Setup.msi -d "SourceDir=<本目录>"
 
 ## 六、排错
 
-| 日志关键字 | 含义与处理 |
-|---|---|
-| `BOUND ...` | 已成功绑定默认 USB 麦克风、父 Hub 与端口号 |
-| `TARGET_CHANGED ...` | 默认输入或物理 USB 口发生变化，已自动重新绑定 |
-| `CYCLE ...` | 已执行端口电源循环，正在等待设备重新枚举 |
-| `ENDPOINT_DISABLED` | 该音频端点在系统里被手动禁用，未做端口循环（需在声音设置中启用） |
-| `NEED_UNPLUG` | 端口电源循环未能拉回设备：优先换一根 USB 线，再换另一个后置 USB 2.0 口（勿经 Hub / 前置面板）；仍复发则是麦克风本体不稳，建议换 USB Audio 2.0 或带专用驱动的型号 |
+| 日志关键字                | 含义与处理                                                                                              |
+| -------------------- | -------------------------------------------------------------------------------------------------- |
+| `BOUND ...`          | 已成功绑定默认 USB 麦克风、父 Hub 与端口号                                                                         |
+| `TARGET_CHANGED ...` | 默认输入或物理 USB 口发生变化，已自动重新绑定                                                                          |
+| `CYCLE ...`          | 第 ① 级：已执行端口电源循环，正在等待设备重新枚举                                                                             |
+| `CYCLE ... err=50`   | 设备已从 USB 总线脱枚举，端口上没有设备可循环，直接跳到第 ② 级（Win10 21H2+ / Win11 对空端口固定返回 `ERROR_NOT_SUPPORTED=50`） |
+| `ESCALATE1 ...`      | 第 ② 级：`CM_Reenumerate_DevNode` 重新枚举父 Hub（不影响同 Hub 其他设备）                                                    |
+| `ESCALATE2 ...`      | 第 ③ 级：父 Hub 禁用→启用，强制全端口重新枚举；同一 Hub 上的键鼠等 USB 设备会瞬断 2~3 秒后自动恢复，无需重启系统                          |
+| `AUTO_RECOVERED`     | 某一级恢复成功，后面附带成功的阶段名                                                                                       |
+| `ENDPOINT_DISABLED`  | 该音频端点在系统里被手动禁用，未做端口循环（需在声音设置中启用）                                                                   |
+| `NEED_UNPLUG`        | 三级自动恢复均失败：优先换一根 USB 线，再换另一个后置 USB 2.0 口（勿经 Hub / 前置面板）；仍复发则是麦克风本体或主板 USB 控制器不稳，建议换 USB Audio 2.0 或带专用驱动的型号 |
 
 辅助建议（稳定运行条件，非根因修复）：
+
 - 关闭「USB 选择性暂停」：AC/DC 均设为 0；
 - 经典声音面板 → 该麦克风「高级」→ 取消勾选「允许应用独占控制此设备」，避免语音输入法、远程控制软件独占占用音频流；
 - 音频增强（Voice Clarity）可按识别效果自由开闭，本故障与它无关。
 
 ## 七、目录说明
 
-| 文件 | 用途 |
-|---|---|
-| `UsbMicGuard-Setup.msi` | 正式 Windows Installer 安装包（含安装成功提示） |
-| `Product.wxs` | WiX v5 安装包工程（含服务注册与成功提示自定义动作） |
-| `UsbMicGuardSvc.cs` / `UsbMicGuardSvc.csproj` | 服务源码与 Visual Studio 工程 |
-| `UsbMicGuard.config` | 默认配置模板 |
-| `UsbMicGuard-Setup.vbs` / `.ps1` / `UsbMicGuard-Uninstall.vbs` | 便携自编译安装/卸载器 |
-| `build-setup.ps1` | 生成自包含 `UsbMicGuard-Setup.ps1` |
-| `UsbMicGuard-README.txt` | 英文简版说明 |
-| `legacy/` | 早期硬编码版本守护脚本，仅作归档对照 |
+| 文件                                                             | 用途                                |
+| -------------------------------------------------------------- | --------------------------------- |
+| `UsbMicGuard-Setup.msi`                                        | 正式 Windows Installer 安装包（含安装成功提示） |
+| `Product.wxs`                                                  | WiX v5 安装包工程（含服务注册与成功提示自定义动作）     |
+| `UsbMicGuardSvc.cs` / `UsbMicGuardSvc.csproj`                  | 服务源码与 Visual Studio 工程            |
+| `UsbMicGuard.config`                                           | 默认配置模板                            |
+| `UsbMicGuard-Setup.vbs` / `.ps1` / `UsbMicGuard-Uninstall.vbs` | 便携自编译安装/卸载器                       |
+| `build-setup.ps1`                                              | 生成自包含 `UsbMicGuard-Setup.ps1`     |
+| `UsbMicGuard-README.txt`                                       | 英文简版说明                            |
+| `legacy/`                                                      | 早期硬编码版本守护脚本，仅作归档对照                |

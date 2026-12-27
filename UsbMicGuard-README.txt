@@ -7,9 +7,14 @@ WHAT IT DOES
   endpoint + SetupAPI USB audio device enumeration). No hardcoded VID/PID, endpoint
   GUID, hub or port. Works after moving to another PC or moving the mic to another port.
 - Every 2 seconds checks whether that USB microphone is still present and active.
-- On silent USB drop (2 consecutive checks), sends IOCTL_USB_HUB_CYCLE_PORT to the
-  parent hub port = software unplug/replug. The mic re-enumerates automatically,
-  no manual replug and no reboot. 30s cooldown, 20s recovery wait.
+- On silent USB drop (2 consecutive checks), runs a 3-stage automatic recovery:
+  1) IOCTL_USB_HUB_CYCLE_PORT on the parent hub port (software unplug/replug);
+  2) CM_Reenumerate_DevNode on the parent hub;
+  3) Disable/Enable the parent hub to force full port re-enumeration (other USB
+     devices on that hub briefly reconnect; no OS reboot).
+  Win10 21H2+ / Win11 return ERROR_NOT_SUPPORTED (50) when the device already
+  dropped off the bus, so stage 1 is skipped straight to stage 2 in that case.
+  30s cooldown, 20s recovery wait per stage.
 - Logs to %ProgramData%\UsbMicGuard\usb-mic-guard.log and Windows Application event
   log (source UsbMicGuard). Heartbeat every 30 minutes.
 
@@ -51,8 +56,11 @@ TROUBLESHOOTING
 - "BOUND ..." line shows the auto-detected microphone, hub and port.
 - "TARGET_CHANGED ..." means the default input or physical port changed and the
   guard re-bound automatically.
-- "NEED_UNPLUG" means the port power cycle did not bring it back: try another USB
-  cable / another rear USB 2.0 port, or replace the microphone itself.
+- "CYCLE ... err=50" means the device already vanished from the USB bus; escalation
+  stages (ESCALATE1/ESCALATE2) run automatically.
+- "AUTO_RECOVERED stage=..." shows which stage brought the microphone back.
+- "NEED_UNPLUG" means all 3 automatic stages failed: try another USB cable / another
+  rear USB 2.0 port, or replace the microphone itself.
 
 NOTES
 - Requires administrator rights at install time only (UAC).
