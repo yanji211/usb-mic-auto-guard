@@ -119,3 +119,18 @@ wix build Product.wxs -o UsbMicGuard-Setup.msi -d "SourceDir=<本目录>"
 | `build-setup.ps1`                                              | 生成自包含 `UsbMicGuard-Setup.ps1`     |
 | `UsbMicGuard-README.txt`                                       | 英文简版说明                            |
 | `legacy/`                                                      | 早期硬编码版本守护脚本，仅作归档对照                |
+
+## 八、实测验证记录
+
+2026-12-27，Windows 11 Pro 26H2（Build 26300.10251），麦克风 `VID_0112&PID_0200` @ `USB\ROOT_HUB30\4&C7355C0&0&0` Port 2：
+
+```
+16:08:19 [SVC] DROP detected ... port=2
+16:08:19 [SVC] CYCLE #1 result=DeviceIoControl failed err=50 usbdStatus=0
+16:08:30 [SVC] ESCALATE1 pnputil exit=3010  (USB\ROOT_HUB30\4&c7355c0&0&0)
+16:09:01 [SVC] ESCALATE2 ... pnputil exit=3010 (PCI\VEN_8086&DEV_7A60...)
+16:09:30 [SVC] DROP detected ... port=2
+16:09:34 [SVC] AUTO_RECOVERED stage=hub-restart
+```
+
+结论：设备从 USB 总线静默脱枚举后，端口循环返回 `err=50`（空端口无效），由第 ② 级 `pnputil /restart-device` 重启父 Hub 把麦克风自动拉回，未手动拔插、未重启系统。`exit=3010` 为 `ERROR_SUCCESS_REBOOT_REQUIRED`（命令已成功执行，PnP 建议择机重启以完成全部驱动变更），不影响本次恢复。
